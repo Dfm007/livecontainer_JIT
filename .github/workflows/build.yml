@@ -1,0 +1,206 @@
+name: Build LiveContainer-JIT (LiveContainer + StikDebug, no SideStore)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-livecontainer-jit-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Pinned upstream: 123huaiyy/LiveContainer-Ultimate v3.8.15.6-ultimate
+  UPSTREAM_REPO: https://github.com/123huaiyy/LiveContainer-Ultimate.git
+  UPSTREAM_COMMIT: 9b0f90d963b8bcf002bd5d1fc218886afd6068ce
+  RELEASE_TAG: v3.8.15-jit
+
+jobs:
+  build:
+    name: Build LiveContainer 3.8.15 + built-in StikDebug 3.3.0 (no SideStore)
+    runs-on: xcode-27
+    timeout-minutes: 90
+    steps:
+      - name: Checkout this repository (overlay)
+        uses: actions/checkout@v4
+
+      - name: Clone pinned upstream LiveContainer Ultimate
+        run: |
+          git clone --filter=blob:none "$UPSTREAM_REPO" upstream
+          git -C upstream checkout "$UPSTREAM_COMMIT"
+          git -C upstream log -1 --format='upstream %H %cs %s'
+
+      - name: Apply overlay (remove SideStore)
+        run: |
+          cp -R overlay/. upstream/
+          echo "Overlay files applied:"
+          find overlay -type f | sort
+
+      - name: Setup Xcode 27.2
+        uses: maxim-lobanov/setup-xcode@v1.6.0
+        with:
+          xcode-version: '27.2'
+
+      - name: Install build tools (ldid & dylibify)
+        working-directory: upstream
+        run: |
+          brew install ldid
+          curl -fsSL -o dylibify https://github.com/LiveContainer/dylibify/releases/download/1.0/dylibify
+          chmod +x dylibify
+
+      - name: Check cached StikPairFFI.xcframework
+        id: sp-cache
+        uses: actions/cache@v4
+        with:
+          path: upstream/dist/StikPairFFI.xcframework
+          key: stikpair-ffi-xcode272-ios15-${{ hashFiles('upstream/StikPairFFI/**') }}
+
+      - name: Install Rust iOS arm64 target
+        if: steps.sp-cache.outputs.cache-hit != 'true'
+        run: |
+          echo "DEVELOPER_DIR=$(xcode-select -p)" >> "$GITHUB_ENV"
+          rustup target add aarch64-apple-ios
+
+      - name: Cache Rust build artifacts
+        if: steps.sp-cache.outputs.cache-hit != 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: upstream/StikPairFFI
+
+      - name: Build StikPairFFI.xcframework
+        if: steps.sp-cache.outputs.cache-hit != 'true'
+        working-directory: upstream
+        run: |
+          chmod +x StikPairFFI/build_xcframework.sh
+          bash StikPairFFI/build_xcframework.sh "$PWD/dist/StikPairFFI.xcframework"
+
+      - name: Restore LiveContainer Dependencies cache (StikJIT 2.0.1)
+        uses: actions/cache@v4
+        with:
+          path: upstream/LiveContainer/Dependencies
+          key: lc-deps-stikjit-201-v1
+
+      - name: Prepare LiveContainer Dependencies
+        working-directory: upstream/LiveContainer
+        run: bash .github/prepare_dependencies.sh
+
+      - name: Download / Cache StikDebug 3.3.0 IPA
+        uses: actions/cache@v4
+        id: sd-ipa-cache
+        with:
+          path: upstream/dist/StikDebug-3.3.0.ipa
+          key: stikdebug-ipa-330-v1
+
+      - name: Fetch StikDebug 3.3.0 IPA
+        if: steps.sd-ipa-cache.outputs.cache-hit != 'true'
+        working-directory: upstream
+        run: |
+          mkdir -p dist
+          curl -fsSL -o dist/StikDebug-3.3.0.ipa "https://github.com/StikDebug/StikDebug/releases/download/3.3.0/StikDebug-3.3.0.ipa"
+
+      - name: Cache Bundled Official DDI (Cryptex & Personalized)
+        id: ddi-cache
+        uses: actions/cache@v4
+        with:
+          path: upstream/dist/bundled-ddi
+          key: bundled-ddi-doronz88-v1
+
+      - name: Fetch Official Bundled DDI
+        if: steps.ddi-cache.outputs.cache-hit != 'true'
+        working-directory: upstream
+        run: |
+          set -euo pipefail
+          BASE="https://github.com/doronz88/DeveloperDiskImage/raw/refs/heads/main/PersonalizedImages"
+          mkdir -p dist/bundled-ddi/Xcode_iOS_DDI_Cryptex dist/bundled-ddi/Xcode_iOS_DDI_Personalized
+          for f in BuildManifest.plist Image.dmg Image.dmg.trustcache Image.dmg.cryptex_info Image.dmg.root_hash; do
+            curl -fsSL --retry 3 --retry-delay 2 \
+              "$BASE/Xcode_iOS_DDI_Cryptex/$f" \
+              -o "dist/bundled-ddi/Xcode_iOS_DDI_Cryptex/$f"
+          done
+          for f in BuildManifest.plist Image.dmg Image.dmg.trustcache; do
+            curl -fsSL --retry 3 --retry-delay 2 \
+              "$BASE/Xcode_iOS_DDI_Personalized/$f" \
+              -o "dist/bundled-ddi/Xcode_iOS_DDI_Personalized/$f"
+          done
+          ls -lh dist/bundled-ddi/Xcode_iOS_DDI_Cryptex dist/bundled-ddi/Xcode_iOS_DDI_Personalized
+
+      - name: Copy StikPairFFI.xcframework into LiveContainer/Dependencies
+        working-directory: upstream
+        run: |
+          rm -rf LiveContainer/Dependencies/StikPairFFI.xcframework
+          cp -R dist/StikPairFFI.xcframework LiveContainer/Dependencies/StikPairFFI.xcframework
+          ls -la LiveContainer/Dependencies
+
+      - name: Archive LiveContainer (built-in StikJIT 2.0.1)
+        working-directory: upstream
+        run: |
+          set -o pipefail
+          mkdir -p build/logs
+          xcodebuild archive \
+            -project LiveContainer/LiveContainer.xcodeproj \
+            -scheme LiveContainer \
+            -sdk iphoneos \
+            -arch arm64 \
+            -configuration Release \
+            -derivedDataPath "$PWD/build/dd" \
+            -archivePath "$PWD/build/archive" \
+            -xcconfig "$PWD/scripts/xcconfig/ultimate.xcconfig" \
+            2>&1 | tee build/logs/archive.log | tail -n 100
+
+      - name: Package LiveContainer-JIT.ipa (no SideStore)
+        run: |
+          mkdir -p dist/releases
+          BUNDLED_DDI_DIR="$PWD/upstream/dist/bundled-ddi" \
+          bash upstream/scripts/package_edition.sh \
+            "$PWD/upstream/build/archive.xcarchive" \
+            "$PWD/dist/releases/LiveContainer-JIT.ipa" \
+            "$PWD/upstream/dylibify" \
+            "$PWD/upstream/LiveContainer" \
+            "$PWD/upstream/dist/StikDebug-3.3.0.ipa"
+
+      - name: Verify IPA
+        run: |
+          python3 upstream/scripts/verify_ipas.py dist/releases/LiveContainer-JIT.ipa
+          (cd dist/releases && shasum -a 256 *.ipa > SHA256SUMS.txt)
+          cat dist/releases/SHA256SUMS.txt
+          ls -lh dist/releases
+
+      - name: Upload build logs on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: livecontainer-jit-build-logs
+          path: upstream/build/logs/
+          if-no-files-found: ignore
+
+      - name: Upload IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LiveContainer-JIT
+          path: |
+            dist/releases/LiveContainer-JIT.ipa
+            dist/releases/SHA256SUMS.txt
+
+      - name: Publish Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          cat > dist/releases/release_notes.md <<'EOF'
+          LiveContainer 3.8.15 + 内置 StikDebug 3.3.0 / StikJIT 2.0.1 二合一版，**不含 SideStore**。
+
+          - 基于 123huaiyy/LiveContainer-Ultimate v3.8.15.6-ultimate（commit 9b0f90d）修改，移除了内置 SideStore 与其小组件扩展。
+          - 没有自刷新能力：请用外部 SideStore / AltStore 或签名证书安装与刷新（免费 Apple ID 签名 7 天过期）。
+          - 使用 JIT 前请开启开发者模式与 LocalDevVPN，并完成配对（支持本机无线自配对）。
+          EOF
+          gh release delete "$RELEASE_TAG" --yes --cleanup-tag 2>/dev/null || true
+          gh release create "$RELEASE_TAG" \
+            dist/releases/LiveContainer-JIT.ipa \
+            dist/releases/SHA256SUMS.txt \
+            --title "LiveContainer-JIT 3.8.15 (LiveContainer + StikDebug)" \
+            --notes-file dist/releases/release_notes.md \
+            --latest
